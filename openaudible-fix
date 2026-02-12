@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""
+Generate an OpenAudible-compatible books.json from audiobook files.
+
+Scans a directory (default: ~/Library/OpenAudible/books/) for .m4b and .mp3
+audiobook files, extracts embedded metadata via ffprobe, and produces a
+books.json matching the OpenAudible schema.
+
+MP3 files produced by OpenAudible embed a `json64` tag containing the full
+book record as base64-encoded JSON — this is the primary metadata source.
+For m4b-only files, metadata is reconstructed from embedded tags and chapters.
+
+Requirements: ffprobe (from ffmpeg) must be on PATH.
+
+Usage:
+    ./generate_books_json.py [OPTIONS]
+
+Options:
+    -d, --dir PATH        Books directory (default: ~/Library/OpenAudible/books)
+    -o, --output PATH     Output file (default: stdout)
+    -p, --pretty          Pretty-print JSON output
+    -q, --quiet           Suppress progress on stderr
+    -h, --help            Show this help
+"""
+
+import argparse
+import base64
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+DEFAULT_BOOKS_DIR = os.path.expanduser("~/Library/OpenAudible/books")
+
+
+def ffprobe_json(filepath, show_chapters=False):
+    cmd = [
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_format",
+    ]
+    if show_chapters:
+        cmd.append("-show_chapters")
+    cmd.append(str(filepath))
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    return None
+
+
+def format_duration(total_seconds):
+    total_seconds = int(total_seconds)
+    h = total_seconds // 3600
+    m = (total_seconds % 3600) // 60
+    s = total_seconds % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def round_seconds_to_minutes(total_seconds):
+    return int(math.ceil(total_seconds / 60.0)) * 60
+
+
+def parse_chapters(probe_data):
+    chapters = []
+    for ch in probe_data.get("chapters", []):
+        start_ms = int(ch.get("start", 0))
+        end_ms = int(ch.get("end", start_ms))
+        length_ms = end_ms - start_ms
+        title = ch.get("tags", {}).get("title", f"Chapter {ch.get('id', 0) + 1}")
+        chapters.append({
+            "start_offset_ms": start_ms,
+            "length_ms": length_ms,
+            "title": title,
+            "start_offset_sec": start_ms // 1000,
+        })
+    return chapters
+
+
+def strip_html(text):
+    if not text:
+        return text
+    return re.sub(r"<[^>]+>", "", text)
+
+
+def build_record_from_mp3_json64(mp3_path, books_dir):
+    probe = ffprobe_json(mp3_path)
+    if not probe:
+        return None
+    tags = probe.get("format", {}).get("tags", {})
+    j64 = tags.get("json64")
+    if not j64:
+        return None
+    try:
+        record = json.loads(base64.b64decode(j64))
+    except (json.JSONDecodeError, Exception):
+        return None
+    return record
+
+
+def build_record_from_m4b(m4b_path):
+    probe = ffprobe_json(m4b_path, show_chapters=True)
+    if not probe:
+        return None
+
+    fmt = probe.get("format", {})
+    tags = fmt.get("tags", {})
+    duration_secs = float(fmt.get("duration", 0))
+
+    title_short = tags.get("title", "")
+    title_full = tags.get("album", title_short)
+    artist = tags.get("artist", tags.get("album_artist", ""))
+    narrator = tags.get("composer", "")
+    description = tags.get("description", tags.get("comment", ""))
+    copyright_str = tags.get("copyright", "")
+    date_str = tags.get("date", "")
+
+    release_date = ""
+    if date_str:
+        if len(date_str) == 4:
+            release_date = f"{date_str}-01-01"
+        elif len(date_str) >= 10:
+            release_date = date_str[:10]
+        else:
+            release_date = date_str
+
+    chapters = parse_chapters(probe)
+
+    record = {}
+    if copyright_str:
+        record["copyright"] = copyright_str
+    if chapters:
+        record["chapters"] = chapters
+    if description:
+        record["description"] = description
+    if title_full:
+        record["title"] = title_full
+    record["duration"] = format_duration(duration_secs)
+    record["seconds"] = round_seconds_to_minutes(duration_secs)
+    if narrator:
+        record["narrated_by"] = narrator
+    if description:
+        record["summary"] = description
+    if artist:
+        record["author"] = artist
+    if title_short:
+        record["title_short"] = title_short
+    record["filename"] = Path(m4b_path).stem
+    if release_date:
+        record["release_date"] = release_date
+
+    return record
+
+
+def discover_files(stem, books_dir):
+    files = []
+    meta_dir = os.path.dirname(books_dir)
+
+    art_dirs = [os.path.join(books_dir, "art"), os.path.join(meta_dir, "art")]
+    aax_dirs = [os.path.join(books_dir, "aax"), os.path.join(meta_dir, "aax")]
+
+    for d in art_dirs:
+        if os.path.isfile(os.path.join(d, f"{stem}.jpg")):
+            files.append({"path": f"{stem}.jpg", "kind": "image", "type": "ART"})
+            break
+
+    for d in aax_dirs:
+        if os.path.isfile(os.path.join(d, f"{stem}.AAX")):
+            files.append({"path": f"{stem}.AAX", "kind": "audio", "type": "AAX"})
+            break
+
+    m4b_path = os.path.join(books_dir, f"{stem}.m4b")
+    if os.path.isfile(m4b_path):
+        files.append({"path": f"{stem}.m4b", "kind": "audio", "type": "M4B"})
+
+    mp3_path = os.path.join(books_dir, f"{stem}.mp3")
+    if os.path.isfile(mp3_path):
+        files.append({"path": f"{stem}.mp3", "kind": "audio", "type": "MP3"})
+
+    pdf_path = os.path.join(books_dir, f"{stem}.pdf")
+    if os.path.isfile(pdf_path):
+        files.append({"path": f"{stem}.pdf", "kind": "other", "type": "PDF"})
+
+    return files
+
+
+def enrich_record(record, stem, books_dir, m4b_path):
+    record["filename"] = stem
+
+    actual_files = discover_files(stem, books_dir)
+    if actual_files:
+        record["files"] = actual_files
+
+    if "key" not in record and "product_id" in record:
+        record["key"] = record["product_id"]
+
+    if "seconds" not in record and m4b_path:
+        probe = ffprobe_json(m4b_path)
+        if probe:
+            dur = float(probe.get("format", {}).get("duration", 0))
+            record["seconds"] = round_seconds_to_minutes(dur)
+            record["duration"] = format_duration(dur)
+
+    if "chapters" not in record and m4b_path:
+        probe = ffprobe_json(m4b_path, show_chapters=True)
+        if probe and probe.get("chapters"):
+            record["chapters"] = parse_chapters(probe)
+
+    return record
+
+
+FIELD_ORDER = [
+    "rating_average", "copyright", "chapters", "abridged", "description",
+    "read_status", "language", "pdf_url", "title", "info_link", "duration",
+    "author_link", "seconds", "narrated_by", "product_id", "genre", "key",
+    "summary", "author", "image_url", "title_short", "rating_count",
+    "download_link", "filename", "release_date", "user_id", "ayce",
+    "publisher", "files", "asin", "region", "purchase_date",
+    "series_name", "series_sequence", "series_link", "position_ms",
+]
+
+
+def order_record(record):
+    ordered = {}
+    for key in FIELD_ORDER:
+        if key in record:
+            ordered[key] = record[key]
+    for key in record:
+        if key not in ordered:
+            ordered[key] = record[key]
+    return ordered
+
+
+def scan_books_directory(books_dir):
+    stems = set()
+    for name in os.listdir(books_dir):
+        if name.endswith(".m4b"):
+            stems.add(name[:-4])
+    sub_books = os.path.join(books_dir, "books")
+    if os.path.isdir(sub_books):
+        for name in os.listdir(sub_books):
+            if name.endswith(".m4b"):
+                stems.add(name[:-4])
+    return sorted(stems)
+
+
+def generate_books_json(books_dir, quiet=False):
+    stems = scan_books_directory(books_dir)
+    total = len(stems)
+    books = []
+
+    for i, stem in enumerate(stems):
+        if not quiet:
+            print(f"\r[{i + 1}/{total}] {stem[:60]}", end="", file=sys.stderr)
+
+        m4b_path = os.path.join(books_dir, f"{stem}.m4b")
+        mp3_path = os.path.join(books_dir, f"{stem}.mp3")
+        sub_m4b = os.path.join(books_dir, "books", f"{stem}.m4b")
+        sub_mp3 = os.path.join(books_dir, "books", f"{stem}.mp3")
+
+        if not os.path.isfile(m4b_path) and os.path.isfile(sub_m4b):
+            m4b_path = sub_m4b
+        if not os.path.isfile(mp3_path) and os.path.isfile(sub_mp3):
+            mp3_path = sub_mp3
+
+        record = None
+        if os.path.isfile(mp3_path):
+            record = build_record_from_mp3_json64(mp3_path, books_dir)
+
+        if record is None and os.path.isfile(m4b_path):
+            record = build_record_from_m4b(m4b_path)
+
+        if record is None:
+            if not quiet:
+                print(f"\n  WARN: skipped {stem} (no metadata)", file=sys.stderr)
+            continue
+
+        record = enrich_record(record, stem, books_dir, m4b_path)
+        record = order_record(record)
+        books.append(record)
+
+    if not quiet:
+        print(f"\n\nProcessed {len(books)} books.", file=sys.stderr)
+
+    return books
+
+
+def audit_books_json(json_path, books_dir):
+    with open(json_path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+
+    if not isinstance(records, list):
+        print(f"Error: {json_path} is not a JSON array.", file=sys.stderr)
+        sys.exit(1)
+
+    json_filenames = {}
+    for rec in records:
+        fn = rec.get("filename", "")
+        if fn and not rec.get("directory_type"):
+            json_filenames[fn] = rec
+
+    disk_stems = set()
+    extensions = (".m4b", ".mp3", ".pdf")
+    for name in os.listdir(books_dir):
+        if os.path.isfile(os.path.join(books_dir, name)):
+            stem, ext = os.path.splitext(name)
+            if ext.lower() in extensions:
+                disk_stems.add(stem)
+    sub_books = os.path.join(books_dir, "books")
+    if os.path.isdir(sub_books):
+        for name in os.listdir(sub_books):
+            if os.path.isfile(os.path.join(sub_books, name)):
+                stem, ext = os.path.splitext(name)
+                if ext.lower() in extensions:
+                    disk_stems.add(stem)
+    art_dir = os.path.join(books_dir, "art")
+    art_stems = set()
+    if os.path.isdir(art_dir):
+        for name in os.listdir(art_dir):
+            if name.lower().endswith(".jpg"):
+                art_stems.add(os.path.splitext(name)[0])
+    aax_dir = os.path.join(books_dir, "aax")
+    aax_stems = set()
+    if os.path.isdir(aax_dir):
+        for name in os.listdir(aax_dir):
+            if name.upper().endswith(".AAX"):
+                aax_stems.add(os.path.splitext(name)[0])
+
+    all_disk = disk_stems | art_stems | aax_stems
+    json_set = set(json_filenames.keys())
+
+    in_json_not_disk = sorted(json_set - all_disk)
+    on_disk_not_json = sorted(all_disk - json_set)
+    in_both = sorted(json_set & all_disk)
+
+    print(f"books.json entries:   {len(json_filenames)}")
+    print(f"Files on disk:        {len(all_disk)}")
+    print(f"Matched:              {len(in_both)}")
+    print()
+
+    if in_json_not_disk:
+        print(f"IN JSON BUT NO FILES ON DISK ({len(in_json_not_disk)}):")
+        for fn in in_json_not_disk:
+            title = json_filenames[fn].get("title_short", fn)
+            print(f"  - {title}")
+        print()
+
+    if on_disk_not_json:
+        print(f"ON DISK BUT NOT IN JSON ({len(on_disk_not_json)}):")
+        for fn in on_disk_not_json:
+            file_types = []
+            for ext in [".m4b", ".mp3", ".pdf"]:
+                if os.path.isfile(os.path.join(books_dir, fn + ext)):
+                    file_types.append(ext)
+                if os.path.isfile(os.path.join(sub_books, fn + ext)):
+                    file_types.append(ext)
+            if fn in art_stems:
+                file_types.append(".jpg")
+            if fn in aax_stems:
+                file_types.append(".AAX")
+            print(f"  - {fn}  [{', '.join(file_types)}]")
+        print()
+
+    missing_fields_count = {}
+    empty_chapters = []
+    for fn in in_both:
+        rec = json_filenames[fn]
+        for field in ["title", "author", "narrated_by", "duration", "asin", "genre"]:
+            if not rec.get(field):
+                missing_fields_count.setdefault(field, []).append(fn)
+        if not rec.get("chapters"):
+            empty_chapters.append(fn)
+
+    if missing_fields_count:
+        print("MISSING KEY FIELDS:")
+        for field, fns in sorted(missing_fields_count.items(), key=lambda x: -len(x[1])):
+            print(f"  {field}: {len(fns)} books missing")
+            if len(fns) <= 5:
+                for fn in fns:
+                    print(f"    - {fn}")
+        print()
+
+    if empty_chapters:
+        print(f"NO CHAPTERS: {len(empty_chapters)} books")
+        if len(empty_chapters) <= 10:
+            for fn in empty_chapters:
+                print(f"  - {fn}")
+        print()
+
+    files_mismatch = []
+    for fn in in_both:
+        rec = json_filenames[fn]
+        actual = discover_files(fn, books_dir)
+        actual_paths = {f["path"] for f in actual}
+        json_paths = {f["path"] for f in rec.get("files", [])}
+        if actual_paths != json_paths:
+            files_mismatch.append((fn, json_paths, actual_paths))
+
+    if files_mismatch:
+        print(f"FILES ARRAY MISMATCH ({len(files_mismatch)}):")
+        for fn, jp, ap in files_mismatch[:10]:
+            added = ap - jp
+            removed = jp - ap
+            parts = []
+            if added:
+                parts.append(f"on disk not in json: {', '.join(sorted(added))}")
+            if removed:
+                parts.append(f"in json not on disk: {', '.join(sorted(removed))}")
+            print(f"  - {fn}: {'; '.join(parts)}")
+        if len(files_mismatch) > 10:
+            print(f"  ... and {len(files_mismatch) - 10} more")
+        print()
+
+    if not in_json_not_disk and not on_disk_not_json and not files_mismatch:
+        print("All entries match files on disk.")
+
+
+def fix_books_json(json_path, books_dir, output_path):
+    with open(json_path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+
+    if not isinstance(records, list):
+        print(f"Error: {json_path} is not a JSON array.", file=sys.stderr)
+        sys.exit(1)
+
+    fixed = 0
+    for rec in records:
+        fn = rec.get("filename", "")
+        if not fn or rec.get("directory_type"):
+            continue
+        actual = discover_files(fn, books_dir)
+        old_paths = {f["path"] for f in rec.get("files", [])}
+        new_paths = {f["path"] for f in actual}
+        if old_paths != new_paths:
+            rec["files"] = actual
+            fixed += 1
+
+    dest = output_path or json_path
+    with open(dest, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False)
+        f.write("\n")
+
+    print(f"Updated files array for {fixed} of {len(records)} books.", file=sys.stderr)
+    print(f"Wrote {dest}", file=sys.stderr)
+
+    if not output_path:
+        meta_dir = os.path.dirname(books_dir)
+        meta_books = os.path.join(meta_dir, "books.json")
+        if os.path.isfile(meta_books) and os.path.abspath(meta_books) != os.path.abspath(json_path):
+            fix_books_json_single(meta_books, books_dir)
+
+
+def fix_books_json_single(json_path, books_dir):
+    import shutil
+
+    with open(json_path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+
+    if not isinstance(records, list):
+        return
+
+    backup = json_path + ".bak"
+    shutil.copy2(json_path, backup)
+    print(f"Backed up to {backup}", file=sys.stderr)
+
+    fixed = 0
+    for rec in records:
+        fn = rec.get("filename", "")
+        if not fn or rec.get("directory_type"):
+            continue
+        actual = discover_files(fn, books_dir)
+        old_paths = {f["path"] for f in rec.get("files", [])}
+        new_paths = {f["path"] for f in actual}
+        if old_paths != new_paths:
+            rec["files"] = actual
+            fixed += 1
+
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False)
+        f.write("\n")
+
+    print(f"Updated files array for {fixed} of {len(records)} books.", file=sys.stderr)
+    print(f"Wrote {json_path}", file=sys.stderr)
+
+
+EPILOG = """\
+examples:
+  Diagnose why books are greyed out in OpenAudible:
+    %(prog)s --diagnose
+
+  Move misplaced files to where OpenAudible expects them:
+    %(prog)s --relocate --dry-run
+    %(prog)s --relocate
+
+  Audit an existing books.json against files on disk:
+    %(prog)s -a ~/Library/OpenAudible/books/books.json
+
+  Fix files array in an existing books.json (backs up original):
+    %(prog)s -f ~/Library/OpenAudible/books/books.json
+
+  Generate a new books.json from audio file metadata:
+    %(prog)s -p -o books.json
+
+  Generate from a custom directory:
+    %(prog)s -d /path/to/books -p -o books.json
+"""
+
+
+def get_oa_books_subdir(books_dir):
+    return os.path.join(books_dir, "books")
+
+
+def diagnose(books_dir):
+    meta_dir = os.path.dirname(books_dir)
+    sub = get_oa_books_subdir(books_dir)
+
+    status_path = os.path.join(meta_dir, "status.json")
+    if os.path.isfile(status_path):
+        with open(status_path) as f:
+            status = json.load(f)
+        st = status.get("status", {})
+        print("OpenAudible status:")
+        print(f"  Version:     {status.get('version', '?')}")
+        print(f"  Books:       {st.get('Books', '?')}")
+        print(f"  To_Download: {st.get('To_Download', '?')}")
+        print(f"  To_Convert:  {st.get('To_Convert', '?')}")
+        print(f"  M4B_Files:   {st.get('M4B_Files', '?')}")
+        print(f"  MP3_Files:   {st.get('MP3_Files', '?')}")
+        print(f"  AAX_Files:   {st.get('AAX_Files', '?')}")
+        print()
+
+    def count_audio(directory, ext):
+        if not os.path.isdir(directory):
+            return 0
+        return sum(1 for f in os.listdir(directory)
+                   if f.lower().endswith(ext) and os.path.isfile(os.path.join(directory, f)))
+
+    flat_m4b = count_audio(books_dir, ".m4b")
+    flat_mp3 = count_audio(books_dir, ".mp3")
+    sub_m4b = count_audio(sub, ".m4b")
+    sub_mp3 = count_audio(sub, ".mp3")
+
+    print("File locations:")
+    print(f"  {books_dir}/")
+    print(f"    m4b: {flat_m4b}    mp3: {flat_mp3}")
+    print(f"  {sub}/")
+    print(f"    m4b: {sub_m4b}    mp3: {sub_mp3}")
+    print()
+
+    misplaced_m4b = 0
+    misplaced_mp3 = 0
+    if os.path.isdir(sub):
+        sub_files = set(os.listdir(sub))
+        for f in os.listdir(books_dir):
+            fp = os.path.join(books_dir, f)
+            if not os.path.isfile(fp):
+                continue
+            if f.endswith(".m4b") and f not in sub_files:
+                misplaced_m4b += 1
+            elif f.endswith(".mp3") and f not in sub_files:
+                misplaced_mp3 += 1
+
+    if misplaced_m4b or misplaced_mp3:
+        print("DIAGNOSIS: Files are in the wrong directory.")
+        print(f"  OpenAudible looks for converted files in: {sub}/")
+        print(f"  But {misplaced_m4b} m4b and {misplaced_mp3} mp3 files are in: {books_dir}/")
+        print()
+        print("  This is why books appear greyed out. To fix:")
+        print(f"    ./generate_books_json.py --relocate --dry-run   # preview")
+        print(f"    ./generate_books_json.py --relocate             # move files")
+    else:
+        print("File locations look correct.")
+
+    top_aax = os.path.join(meta_dir, "aax")
+    sub_aax = os.path.join(books_dir, "aax")
+    top_count = count_audio(top_aax, ".aax")
+    sub_count = count_audio(sub_aax, ".aax")
+    if top_count > sub_count:
+        print()
+        print(f"  NOTE: {top_count} AAX files in {top_aax}/")
+        print(f"        {sub_count} AAX files in {sub_aax}/")
+
+
+def relocate_files(books_dir, dry_run=False):
+    sub = get_oa_books_subdir(books_dir)
+    if not os.path.isdir(sub):
+        os.makedirs(sub, exist_ok=True)
+
+    sub_files = set(os.listdir(sub))
+    to_move = []
+    for f in sorted(os.listdir(books_dir)):
+        fp = os.path.join(books_dir, f)
+        if not os.path.isfile(fp):
+            continue
+        if not f.endswith((".m4b", ".mp3")):
+            continue
+        if f not in sub_files:
+            to_move.append(f)
+
+    if not to_move:
+        print("No files need relocating.")
+        return
+
+    print(f"{'[DRY RUN] ' if dry_run else ''}Relocating {len(to_move)} files: {books_dir}/ -> {sub}/")
+    moved = 0
+    for f in to_move:
+        src = os.path.join(books_dir, f)
+        dst = os.path.join(sub, f)
+        if dry_run:
+            print(f"  {f}")
+        else:
+            os.rename(src, dst)
+            moved += 1
+
+    if not dry_run:
+        print(f"Moved {moved} files.")
+        print("Restart OpenAudible for changes to take effect.")
+    else:
+        print(f"\nRun without --dry-run to move these {len(to_move)} files.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Generate OpenAudible-compatible books.json from audiobook files.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-d", "--dir",
+        default=DEFAULT_BOOKS_DIR,
+        help=f"Books directory (default: {DEFAULT_BOOKS_DIR})",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        default=None,
+        help="Output file path (default: stdout)",
+    )
+    parser.add_argument(
+        "-p", "--pretty",
+        action="store_true",
+        help="Pretty-print JSON output",
+    )
+    parser.add_argument(
+        "-q", "--quiet",
+        action="store_true",
+        help="Suppress progress on stderr",
+    )
+    parser.add_argument(
+        "-a", "--audit",
+        default=None,
+        metavar="JSON_FILE",
+        help="Audit an existing books.json against files on disk",
+    )
+    parser.add_argument(
+        "-f", "--fix",
+        default=None,
+        metavar="JSON_FILE",
+        help="Fix files array in existing books.json to match disk (backs up original)",
+    )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Diagnose why books appear greyed out in OpenAudible",
+    )
+    parser.add_argument(
+        "--relocate",
+        action="store_true",
+        help="Move misplaced audio files to where OpenAudible expects them",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview relocate without moving files",
+    )
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.dir):
+        print(f"Error: directory not found: {args.dir}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.diagnose:
+        diagnose(args.dir)
+        return
+
+    if args.relocate:
+        relocate_files(args.dir, dry_run=args.dry_run)
+        return
+
+    if args.audit:
+        if not os.path.isfile(args.audit):
+            print(f"Error: file not found: {args.audit}", file=sys.stderr)
+            sys.exit(1)
+        audit_books_json(args.audit, args.dir)
+        return
+
+    if args.fix:
+        if not os.path.isfile(args.fix):
+            print(f"Error: file not found: {args.fix}", file=sys.stderr)
+            sys.exit(1)
+        if not args.output:
+            import shutil
+            backup = args.fix + ".bak"
+            shutil.copy2(args.fix, backup)
+            print(f"Backed up to {backup}", file=sys.stderr)
+        fix_books_json(args.fix, args.dir, args.output)
+        return
+
+    books = generate_books_json(args.dir, quiet=args.quiet)
+
+    indent = 2 if args.pretty else None
+    json_str = json.dumps(books, indent=indent, ensure_ascii=False)
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(json_str)
+            f.write("\n")
+        if not args.quiet:
+            print(f"Wrote {args.output}", file=sys.stderr)
+    else:
+        print(json_str)
+
+
+if __name__ == "__main__":
+    main()
